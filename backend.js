@@ -4,7 +4,8 @@ import { MongoClient } from "mongodb"
 import Busboy from "busboy" 
 import axios from "axios"   
 import FormData from "form-data" 
-import { fromBuffer } from "file-type" // 🔥 STRICTLY ADDED FOR TERMAI UPLOAD
+// 🔥 STRICT FIX: Import namespace to prevent top-level crash
+import * as FileType from "file-type" 
 
 const app = express()
 
@@ -12,7 +13,7 @@ app.disable("x-powered-by")
 app.set("trust proxy", true)
 
 // =============================================================
-// 🔥 CORS: Explicitly allow the Internal Secret header
+// CORS: Explicitly allow the Internal Secret header
 // =============================================================
 app.use((req, res, next) => {
   res.setHeader("Access-Control-Allow-Origin", "*")
@@ -1471,7 +1472,7 @@ app.get("/:collection", async (req, res) => {
 })
 
 // =============================================================
-// 🔥 20-LAYER UPLOAD SYSTEM EXACTLY FROM YOUR PROXY
+// 20-LAYER UPLOAD SYSTEM
 // =============================================================
 
 async function uploadCatbox(buffer, mimeType, generateFilename) {
@@ -1492,26 +1493,70 @@ async function uploadCatbox(buffer, mimeType, generateFilename) {
 }
 
 // =============================================================
-// 🔥 NEW: UPLOAD TERMAI FUNCTION (Added strictly after Catbox)
+// 🔥 STRICTLY UPDATED UPLOAD TERMAI FUNCTION
 // =============================================================
 const termaiKey = "AIzaBj7z2z3xBjsk";
 const termaiDomain = 'https://c.termai.cc';
 
-async function uploadTermai(buffer) {
-    try {
-        // Detect file extension dynamically
-        const { ext } = await fromBuffer(buffer);
-        const formData = new FormData();
-        formData.append('file', buffer, { filename: `file.${ext}` });
-        const res = await axios.post(`${termaiDomain}/api/upload?key=${termaiKey}`, formData, {
-            headers: formData.getHeaders(),
-            timeout: 30000
-        });
-        if (res.data && res.data.status && res.data.path) return res.data.path;
-        return null;
-    } catch (err) {
-        return null;
+async function uploadTermai(buffer, mimeType = "application/octet-stream") {
+  try {
+    if (!buffer || !Buffer.isBuffer(buffer) || buffer.length === 0) {
+      return null
     }
+
+    let detected = null
+
+    try {
+      if (typeof FileType.fileTypeFromBuffer === "function") {
+        detected = await FileType.fileTypeFromBuffer(buffer)
+      } else if (typeof FileType.fromBuffer === "function") {
+        // Compatibility with older file-type versions
+        detected = await FileType.fromBuffer(buffer)
+      }
+    } catch (detectError) {
+      console.warn("TERMAI FILE TYPE DETECTION FAILED:", detectError?.message || detectError)
+    }
+
+    let ext = detected?.ext || String(mimeType || "").split("/").pop()?.split("+")[0]?.split(";")[0]
+
+    if (!ext || !/^[a-zA-Z0-9]+$/.test(ext)) {
+      ext = "bin"
+    }
+
+    const formData = new FormData()
+
+    formData.append(
+      "file",
+      buffer,
+      {
+        filename: `file.${ext}`,
+        contentType: detected?.mime || mimeType || "application/octet-stream"
+      }
+    )
+
+    const res = await axios.post(
+      `${termaiDomain}/api/upload?key=${encodeURIComponent(termaiKey)}`,
+      formData,
+      {
+        headers: {
+          ...formData.getHeaders(),
+          "User-Agent": "Mozilla/5.0"
+        },
+        timeout: 30000,
+        maxContentLength: 25 * 1024 * 1024,
+        maxBodyLength: 25 * 1024 * 1024
+      }
+    )
+
+    if (res?.data && res.data.status && typeof res.data.path === "string" && res.data.path.length > 0) {
+      return res.data.path
+    }
+
+    return null
+  } catch (error) {
+    console.error("TERMAI UPLOAD ERROR:", error?.message || error)
+    return null
+  }
 }
 
 async function uploadLitterBox(buffer, mimeType, generateFilename) {
@@ -1792,8 +1837,7 @@ async function ultimateUpload(buffer, mimeType, baseName) {
 
   const attempts = [
     () => uploadCatbox(buffer, mimeType, generateFilename),
-    // 🔥 NEW: Termai inserted immediately after Catbox as requested
-    () => uploadTermai(buffer),
+    () => uploadTermai(buffer, mimeType), // 🔥 FIXED: Passed mimeType
     () => uploadElaina(buffer, mimeType, generateFilename),  
     () => uploadPixhost(buffer, `${baseName}.${mimeType.split("/")[1] || "jpg"}`),  
     () => uploadTop4Top(buffer, mimeType, generateFilename),    
@@ -1826,84 +1870,150 @@ async function ultimateUpload(buffer, mimeType, baseName) {
 }
 
 // =============================================================
-// 🔥 EXACT UPLOAD ENDPOINT FROM YOUR PROXY
+// 🔥 STRICTLY HARDENED EXACT UPLOAD ENDPOINT
 // =============================================================
 app.post("/uploadImg", (req, res) => {
-  console.log("📸 Upload request received");
+  console.log("📸 Upload request received")
+
+  let responseSent = false
+
+  const sendOnce = (status, body) => {
+    if (responseSent || res.headersSent) {
+      return
+    }
+    responseSent = true
+    return res.status(status).json(body)
+  }
 
   try {
-    const contentType = req.headers['content-type'] || '';
-    if (!contentType || !contentType.startsWith('multipart/form-data')) {
-      console.log("❌ Invalid content-type:", contentType);
-      return res.status(400).json({ message: "Content-Type must be multipart/form-data" });
+    const contentType = String(req.headers["content-type"] || "")
+
+    if (!contentType || !contentType.toLowerCase().startsWith("multipart/form-data")) {
+      console.log("❌ Invalid content-type:", contentType)
+      return sendOnce(400, { message: "Content-Type must be multipart/form-data" })
     }
 
-    const busboy = Busboy({ headers: req.headers });
+    let busboy
 
-    let fileBuffer = null;
-    let fileName = "upload.png";
-    let fileFound = false;
-    let mimeType = "image/png";
+    try {
+      busboy = Busboy({
+        headers: req.headers,
+        limits: {
+          files: 1,
+          fileSize: 25 * 1024 * 1024,
+          fields: 20,
+          parts: 25
+        }
+      })
+    } catch (error) {
+      console.error("❌ Busboy initialization error:", error?.message || error)
+      return sendOnce(400, { message: "Invalid multipart/form-data request" })
+    }
 
-    busboy.on('file', (fieldname, file, info) => {
-      console.log(`📁 File field: ${fieldname}, filename: ${info.filename}`);
+    let fileBuffer = null
+    let fileName = "upload.png"
+    let fileFound = false
+    let mimeType = "image/png"
+    let fileTooLarge = false
 
-      if (fieldname === 'image') {
-        fileFound = true;
-        fileName = info.filename || "upload.png";
-        mimeType = info.mimeType || "image/png";
-        const chunks = [];
+    busboy.on("file", (fieldname, file, info) => {
+      console.log(`📁 File field: ${fieldname}, filename: ${info?.filename || "unknown"}`)
 
-        file.on('data', (data) => {    
-          chunks.push(data);    
-        });    
-        
-        file.on('end', () => {    
-          fileBuffer = Buffer.concat(chunks);    
-          console.log(`📦 File size: ${fileBuffer.length} bytes`);    
-        });
-      } else {
-        file.resume();
+      if (fieldname !== "image") {
+        file.resume()
+        return
       }
-    });
 
-    busboy.on('finish', async () => {
-      console.log("✅ Busboy finished parsing");
+      if (fileFound) {
+        file.resume()
+        return
+      }
+
+      fileFound = true
+
+      fileName = typeof info?.filename === "string" && info.filename.length > 0 ? info.filename : "upload.png"
+      mimeType = typeof info?.mimeType === "string" && info.mimeType.length > 0 ? info.mimeType : "image/png"
+
+      const chunks = []
+
+      file.on("limit", () => {
+        fileTooLarge = true
+        console.warn("⚠️ Upload exceeded 25 MB limit")
+      })
+
+      file.on("data", chunk => {
+        if (!fileTooLarge) {
+          chunks.push(chunk)
+        }
+      })
+
+      file.on("error", error => {
+        console.error("❌ Uploaded file stream error:", error?.message || error)
+      })
+
+      file.on("end", () => {
+        if (!fileTooLarge) {
+          try {
+            fileBuffer = Buffer.concat(chunks)
+            console.log(`📦 File size: ${fileBuffer.length} bytes`)
+          } catch (error) {
+            console.error("❌ Buffer creation error:", error?.message || error)
+            fileBuffer = null
+          }
+        }
+      })
+    })
+
+    busboy.on("filesLimit", () => console.warn("⚠️ Multipart files limit reached"))
+    busboy.on("partsLimit", () => console.warn("⚠️ Multipart parts limit reached"))
+
+    busboy.on("error", error => {
+      console.error("❌ Busboy error:", error?.message || error)
+      sendOnce(400, { message: "File parsing error: " + (error?.message || "Unknown multipart error") })
+    })
+
+    busboy.on("finish", async () => {
+      console.log("✅ Busboy finished parsing")
+
+      if (responseSent) return
+
+      if (fileTooLarge) return sendOnce(413, { message: "Image is too large. Maximum size is 25 MB." })
 
       if (!fileFound || !fileBuffer || fileBuffer.length === 0) {
-        console.warn("⚠️ No image file found");
-        return res.status(400).json({ message: "No image file found. Field name must be 'image'" });
+        console.warn("⚠️ No image file found")
+        return sendOnce(400, { message: "No image file found. Field name must be 'image'" })
       }
 
-      console.log(`📤 Processing ${fileName} (${fileBuffer.length} bytes)...`);
+      console.log(`📤 Processing ${fileName} (${fileBuffer.length} bytes)...`)
 
       try {
-        const baseName = fileName.split('.')[0] || 'upload';
-        const uploadedUrl = await ultimateUpload(fileBuffer, mimeType, baseName);
+        const rawBaseName = fileName.split(/[\\/]/).pop()?.replace(/\.[^/.]+$/, "") || "upload"
+        const baseName = rawBaseName.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 100) || "upload"
 
-        if (uploadedUrl) {    
-          console.log("✅ Upload successful:", uploadedUrl);    
-          return res.status(200).json({ url: uploadedUrl });    
-        }    
-        
-        console.error("❌ All upload services failed");    
-        return res.status(500).json({ message: "All upload services failed. Please try again later." });
+        const uploadedUrl = await ultimateUpload(fileBuffer, mimeType, baseName)
+
+        if (uploadedUrl && typeof uploadedUrl === 'string' && /^https?:\/\//i.test(uploadedUrl)) {
+          console.log("✅ Upload successful:", uploadedUrl)
+          return sendOnce(200, { url: uploadedUrl })
+        }
+
+        console.error("❌ All upload services failed")
+        return sendOnce(502, { message: "All upload services failed. Please try again later." })
       } catch (error) {
-        console.error("❌ Upload error:", error.message);
-        return res.status(500).json({ message: "Upload failed: " + error.message });
+        console.error("❌ Upload processing error:", error?.stack || error?.message || error)
+        return sendOnce(500, { message: "Upload failed" })
       }
-    });
+    })
 
-    busboy.on('error', (error) => {
-      console.error("❌ Busboy error:", error.message);
-      return res.status(500).json({ message: "File parsing error: " + error.message });
-    });
+    req.on("error", error => {
+      console.error("❌ Request stream error:", error?.message || error)
+      sendOnce(400, { message: "Upload request stream failed" })
+    })
 
-    req.pipe(busboy);
-
+    req.pipe(busboy)
   } catch (error) {
-    console.error("❌ Upload endpoint error:", error.message);
-    return res.status(500).json({ message: "Internal server error: " + error.message });
+    console.error("❌ Upload endpoint error:", error?.stack || error?.message || error)
+    return sendOnce(500, { message: "Internal server error" })
   }
 });
 
