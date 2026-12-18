@@ -292,7 +292,7 @@ function apiKeyMiddleware(req, res, next) {
     // 1. STRICT WEBSITE BYPASS (Bypass keys for your domain)
     const host = req.headers.host || "";
     const referer = req.headers.referer || "";
-    if (host.includes("real-drex-dsr-api.vercel.app") && referer.includes("demon-slayer.rf.gd")) {
+    if (host.includes("real-drex-dsr-api.vercel.app") && referer.includes("demon-slayer.rf.gd" || "kimetsu-no-tensei.cc")) {
       return next();
     }
 
