@@ -1,11 +1,11 @@
 import express from "express"
 import crypto from "crypto"
 import { MongoClient } from "mongodb"
-import Busboy from "busboy" 
-import axios from "axios"   
-import FormData from "form-data" 
+import Busboy from "busboy"
+import axios from "axios"
+import FormData from "form-data"
 // 🔥 STRICT FIX: Import namespace to prevent top-level crash
-import * as FileType from "file-type" 
+import * as FileType from "file-type"
 
 const app = express()
 
@@ -20,6 +20,12 @@ app.use((req, res, next) => {
   res.setHeader("Access-Control-Allow-Methods", "GET,POST,PATCH,DELETE,OPTIONS")
   res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization, X-API-Key, X-Internal-Secret")
   res.setHeader("Access-Control-Max-Age", "86400")
+
+  // ===== NO-CACHE HEADERS (prevents stale responses on website + edge) =====
+  res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate")
+  res.setHeader("Pragma", "no-cache")
+  res.setHeader("Expires", "0")
+  res.setHeader("Surrogate-Control", "no-store")
 
   if (req.method === "OPTIONS") {
     return res.status(204).end()
@@ -96,130 +102,14 @@ async function getDatabase() {
   return mongoConnection
 }
 
-const DOCUMENT_FRESH_TTL = 1000 * 60 * 5
-const DOCUMENT_STALE_TTL = 1000 * 60 * 15
-const COLLECTION_FRESH_TTL = 1000 * 60 * 2
-const COLLECTION_STALE_TTL = 1000 * 60 * 5
-const MAX_CACHE_ENTRIES = 500
-
-const CACHE =
-  globalThis.__BEYONX_CACHE ||
-  new Map()
-
-const IN_FLIGHT =
-  globalThis.__BEYONX_IN_FLIGHT ||
-  new Map()
-
+// =============================================================
+// RATE LIMIT (no cache — only per-IP request timestamps)
+// =============================================================
 const RATE_REQUESTS =
   globalThis.__BEYONX_RATE_REQUESTS ||
   new Map()
 
-globalThis.__BEYONX_CACHE = CACHE
-globalThis.__BEYONX_IN_FLIGHT = IN_FLIGHT
 globalThis.__BEYONX_RATE_REQUESTS = RATE_REQUESTS
-
-function getCacheKey(collection, id = "ALL") {
-  return `${collection}:${id}`
-}
-
-function setCache(key, value, freshTTL, staleTTL) {
-  const now = Date.now()
-
-  CACHE.delete(key)
-
-  CACHE.set(key, {
-    value,
-    createdAt: now,
-    freshUntil: now + freshTTL,
-    staleUntil: now + staleTTL,
-    lastAccess: now
-  })
-
-  enforceCacheLimit()
-}
-
-function getCache(key) {
-  const entry = CACHE.get(key)
-
-  if (!entry) {
-    return null
-  }
-
-  const now = Date.now()
-
-  if (now > entry.staleUntil) {
-    CACHE.delete(key)
-    return null
-  }
-
-  entry.lastAccess = now
-
-  CACHE.delete(key)
-  CACHE.set(key, entry)
-
-  return {
-    value: entry.value,
-    fresh: now <= entry.freshUntil,
-    stale: now > entry.freshUntil
-  }
-}
-
-function enforceCacheLimit() {
-  if (CACHE.size <= MAX_CACHE_ENTRIES) {
-    return
-  }
-
-  const entries = [...CACHE.entries()]
-    .sort(
-      (a, b) =>
-        a[1].lastAccess -
-        b[1].lastAccess
-    )
-
-  const removeCount =
-    CACHE.size -
-    MAX_CACHE_ENTRIES
-
-  for (
-    let i = 0;
-    i < removeCount;
-    i++
-  ) {
-    CACHE.delete(entries[i][0])
-  }
-}
-
-function deleteCache(collection, id) {
-  CACHE.delete(
-    getCacheKey(collection, id)
-  )
-
-  CACHE.delete(
-    getCacheKey(collection)
-  )
-}
-
-function deleteCollectionCache(collection) {
-  const prefix = `${collection}:`
-
-  for (const key of CACHE.keys()) {
-    if (key.startsWith(prefix)) {
-      CACHE.delete(key)
-    }
-  }
-}
-
-function cleanExpiredCache() {
-  const now = Date.now()
-
-  for (
-    const [key, entry] of CACHE.entries()
-  ) {
-    if (now > entry.staleUntil) {
-      CACHE.delete(key)
-    }
-  }
-}
 
 const RATE_LIMIT_WINDOW = 60 * 1000
 const RATE_LIMIT_MAX = 120
@@ -245,30 +135,11 @@ function cleanRateLimitMemory() {
 }
 
 const cleanupTimer = setInterval(() => {
-  cleanExpiredCache()
   cleanRateLimitMemory()
 }, 60000)
 
 if (typeof cleanupTimer.unref === "function") {
   cleanupTimer.unref()
-}
-
-async function deduplicated(key, operation) {
-  const existing = IN_FLIGHT.get(key)
-
-  if (existing) {
-    return existing
-  }
-
-  const promise = Promise.resolve()
-    .then(operation)
-    .finally(() => {
-      IN_FLIGHT.delete(key)
-    })
-
-  IN_FLIGHT.set(key, promise)
-
-  return promise
 }
 
 function secureCompare(a, b) {
@@ -422,14 +293,17 @@ function validateInput(value) {
 app.use(apiKeyMiddleware)
 app.use(rateLimit)
 
+// =============================================================
+// ROUTES — ALL DIRECT MONGODB READS, ZERO CACHE
+// =============================================================
 app.get("/", (req, res) => {
   res.json({
     success: true,
     name: "Powered By Beyonx XSD",
     status: "ONLINE",
     secured: true,
-    cache: true,
-    cacheMode: "SMART-STALE-WHILE-REVALIDATE",
+    cache: false,
+    cacheMode: "DISABLED",
     platform: "VERCEL"
   })
 })
@@ -452,103 +326,17 @@ app.get(
         })
       }
 
-      const cacheKey =
-        getCacheKey(
-          collection,
-          id
-        )
+      const database =
+        await getDatabase()
 
-      const cached =
-        getCache(cacheKey)
+      const data =
+        await database
+          .collection(collection)
+          .findOne({
+            _id: id
+          })
 
-      if (
-        cached &&
-        cached.fresh
-      ) {
-        return res.json({
-          cached: true,
-          stale: false,
-          exists: true,
-          data: cached.value
-        })
-      }
-
-      if (
-        cached &&
-        cached.stale
-      ) {
-        void deduplicated(
-          `refresh:${cacheKey}`,
-          async () => {
-            const database =
-              await getDatabase()
-
-            const data =
-              await database
-                .collection(collection)
-                .findOne({
-                  _id: id
-                })
-
-            if (data) {
-              setCache(
-                cacheKey,
-                cleanDoc(data),
-                DOCUMENT_FRESH_TTL,
-                DOCUMENT_STALE_TTL
-              )
-            } else {
-              CACHE.delete(cacheKey)
-            }
-          }
-        ).catch(error => {
-          console.error(
-            "BACKGROUND CACHE REFRESH ERROR:",
-            error
-          )
-        })
-
-        return res.json({
-          cached: true,
-          stale: true,
-          exists: true,
-          data: cached.value
-        })
-      }
-
-      const result =
-        await deduplicated(
-          `query:${cacheKey}`,
-          async () => {
-            const database =
-              await getDatabase()
-
-            const data =
-              await database
-                .collection(collection)
-                .findOne({
-                  _id: id
-                })
-
-            if (!data) {
-              return null
-            }
-
-            const cleaned =
-              cleanDoc(data)
-
-            setCache(
-              cacheKey,
-              cleaned,
-              DOCUMENT_FRESH_TTL,
-              DOCUMENT_STALE_TTL
-            )
-
-            return cleaned
-          }
-        )
-
-      if (!result) {
+      if (!data) {
         return res.json({
           exists: false
         })
@@ -558,7 +346,7 @@ app.get(
         cached: false,
         stale: false,
         exists: true,
-        data: result
+        data: cleanDoc(data)
       })
     } catch (error) {
       console.error(
@@ -587,91 +375,17 @@ app.get(
         })
       }
 
-      const cacheKey =
-        getCacheKey(collection)
+      const database =
+        await getDatabase()
 
-      const cached =
-        getCache(cacheKey)
-
-      if (
-        cached &&
-        cached.fresh
-      ) {
-        return res.json({
-          cached: true,
-          stale: false,
-          count: cached.value.length,
-          data: cached.value
-        })
-      }
-
-      if (
-        cached &&
-        cached.stale
-      ) {
-        void deduplicated(
-          `refresh:${cacheKey}`,
-          async () => {
-            const database =
-              await getDatabase()
-
-            const docs =
-              await database
-                .collection(collection)
-                .find()
-                .toArray()
-
-            const cleaned =
-              docs.map(cleanDoc)
-
-            setCache(
-              cacheKey,
-              cleaned,
-              COLLECTION_FRESH_TTL,
-              COLLECTION_STALE_TTL
-            )
-          }
-        ).catch(error => {
-          console.error(
-            "BACKGROUND COLLECTION REFRESH ERROR:",
-            error
-          )
-        })
-
-        return res.json({
-          cached: true,
-          stale: true,
-          count: cached.value.length,
-          data: cached.value
-        })
-      }
+      const docs =
+        await database
+          .collection(collection)
+          .find()
+          .toArray()
 
       const cleaned =
-        await deduplicated(
-          `query:${cacheKey}`,
-          async () => {
-            const database =
-              await getDatabase()
-
-            const docs =
-              await database
-                .collection(collection)
-                .find()
-                .toArray()
-
-            const result =
-              docs.map(cleanDoc)
-
-            setCache(
-              cacheKey,
-              result,
-              COLLECTION_FRESH_TTL,
-              COLLECTION_STALE_TTL
-            )
-
-            return result
-          }
-        )
+        docs.map(cleanDoc)
 
       return res.json({
         cached: false,
@@ -793,15 +507,6 @@ app.post(
         )
       }
 
-      deleteCollectionCache(collection)
-
-      CACHE.delete(
-        getCacheKey(
-          collection,
-          id
-        )
-      )
-
       return res.json({
         success: true
       })
@@ -885,15 +590,6 @@ app.patch(
         }
       )
 
-      deleteCollectionCache(collection)
-
-      CACHE.delete(
-        getCacheKey(
-          collection,
-          id
-        )
-      )
-
       return res.json({
         success: true
       })
@@ -936,15 +632,6 @@ app.delete(
         .deleteOne({
           _id: id
         })
-
-      deleteCollectionCache(collection)
-
-      CACHE.delete(
-        getCacheKey(
-          collection,
-          id
-        )
-      )
 
       return res.json({
         success: true
@@ -1002,15 +689,6 @@ app.post(
         }
       )
 
-      deleteCollectionCache("player")
-
-      CACHE.delete(
-        getCacheKey(
-          "player",
-          id
-        )
-      )
-
       return res.json({
         success: true
       })
@@ -1041,101 +719,15 @@ app.get(
         })
       }
 
-      const cacheKey =
-        getCacheKey(
-          "player",
-          id
-        )
-
-      const cached =
-        getCache(cacheKey)
-
-      if (
-        cached &&
-        cached.fresh
-      ) {
-        return res.json({
-          cached: true,
-          stale: false,
-          exists: true,
-          data: cached.value
-        })
-      }
-
-      if (
-        cached &&
-        cached.stale
-      ) {
-        void deduplicated(
-          `refresh:${cacheKey}`,
-          async () => {
-            const database =
-              await getDatabase()
-
-            const data =
-              await database
-                .collection("player")
-                .findOne({
-                  _id: id
-                })
-
-            if (data) {
-              setCache(
-                cacheKey,
-                cleanDoc(data),
-                DOCUMENT_FRESH_TTL,
-                DOCUMENT_STALE_TTL
-              )
-            } else {
-              CACHE.delete(cacheKey)
-            }
-          }
-        ).catch(error => {
-          console.error(
-            "PLAYER BACKGROUND REFRESH ERROR:",
-            error
-          )
-        })
-
-        return res.json({
-          cached: true,
-          stale: true,
-          exists: true,
-          data: cached.value
-        })
-      }
+      const database =
+        await getDatabase()
 
       const data =
-        await deduplicated(
-          `query:${cacheKey}`,
-          async () => {
-            const database =
-              await getDatabase()
-
-            const player =
-              await database
-                .collection("player")
-                .findOne({
-                  _id: id
-                })
-
-            if (!player) {
-              return null
-            }
-
-            const cleaned =
-              cleanDoc(player)
-
-            setCache(
-              cacheKey,
-              cleaned,
-              DOCUMENT_FRESH_TTL,
-              DOCUMENT_STALE_TTL
-            )
-
-            return cleaned
-          }
-        )
+        await database
+          .collection("player")
+          .findOne({
+            _id: id
+          })
 
       if (!data) {
         return res.json({
@@ -1147,7 +739,7 @@ app.get(
         cached: false,
         stale: false,
         exists: true,
-        data
+        data: cleanDoc(data)
       })
     } catch (error) {
       console.error(
@@ -1212,15 +804,6 @@ app.patch(
         }
       )
 
-      deleteCollectionCache("player")
-
-      CACHE.delete(
-        getCacheKey(
-          "player",
-          id
-        )
-      )
-
       return res.json({
         success: true
       })
@@ -1260,15 +843,6 @@ app.delete(
           _id: id
         })
 
-      deleteCollectionCache("player")
-
-      CACHE.delete(
-        getCacheKey(
-          "player",
-          id
-        )
-      )
-
       return res.json({
         success: true
       })
@@ -1289,91 +863,17 @@ app.get(
   "/players",
   async (req, res) => {
     try {
-      const cacheKey =
-        getCacheKey("player")
+      const database =
+        await getDatabase()
 
-      const cached =
-        getCache(cacheKey)
-
-      if (
-        cached &&
-        cached.fresh
-      ) {
-        return res.json({
-          cached: true,
-          stale: false,
-          count: cached.value.length,
-          data: cached.value
-        })
-      }
-
-      if (
-        cached &&
-        cached.stale
-      ) {
-        void deduplicated(
-          `refresh:${cacheKey}`,
-          async () => {
-            const database =
-              await getDatabase()
-
-            const docs =
-              await database
-                .collection("player")
-                .find()
-                .toArray()
-
-            const cleaned =
-              docs.map(cleanDoc)
-
-            setCache(
-              cacheKey,
-              cleaned,
-              COLLECTION_FRESH_TTL,
-              COLLECTION_STALE_TTL
-            )
-          }
-        ).catch(error => {
-          console.error(
-            "PLAYERS BACKGROUND REFRESH ERROR:",
-            error
-          )
-        })
-
-        return res.json({
-          cached: true,
-          stale: true,
-          count: cached.value.length,
-          data: cached.value
-        })
-      }
+      const docs =
+        await database
+          .collection("player")
+          .find()
+          .toArray()
 
       const cleaned =
-        await deduplicated(
-          `query:${cacheKey}`,
-          async () => {
-            const database =
-              await getDatabase()
-
-            const docs =
-              await database
-                .collection("player")
-                .find()
-                .toArray()
-
-            const result =
-              docs.map(cleanDoc)
-
-            setCache(
-              cacheKey,
-              result,
-              COLLECTION_FRESH_TTL,
-              COLLECTION_STALE_TTL
-            )
-
-            return result
-          }
-        )
+        docs.map(cleanDoc)
 
       return res.json({
         cached: false,
@@ -1404,57 +904,14 @@ app.get("/:collection", async (req, res) => {
       })
     }
 
-    const cacheKey = getCacheKey(collection)
+    const database = await getDatabase()
 
-    const cached = getCache(cacheKey)
+    const docs = await database
+      .collection(collection)
+      .find()
+      .toArray()
 
-    if (cached && cached.fresh) {
-      return res.json({
-        cached: true,
-        stale: false,
-        count: cached.value.length,
-        data: cached.value
-      })
-    }
-
-    if (cached && cached.stale) {
-      void deduplicated(`refresh:${cacheKey}`, async () => {
-        const database = await getDatabase()
-
-        const docs = await database
-          .collection(collection)
-          .find()
-          .toArray()
-
-        const cleaned = docs.map(cleanDoc)
-
-        setCache(cacheKey, cleaned, COLLECTION_FRESH_TTL, COLLECTION_STALE_TTL)
-      }).catch(error => {
-        console.error("BACKGROUND COLLECTION REFRESH ERROR:", error)
-      })
-
-      return res.json({
-        cached: true,
-        stale: true,
-        count: cached.value.length,
-        data: cached.value
-      })
-    }
-
-    const cleaned = await deduplicated(`query:${cacheKey}`, async () => {
-      const database = await getDatabase()
-
-      const docs = await database
-        .collection(collection)
-        .find()
-        .toArray()
-
-      const result = docs.map(cleanDoc)
-
-      setCache(cacheKey, result, COLLECTION_FRESH_TTL, COLLECTION_STALE_TTL)
-
-      return result
-    })
+    const cleaned = docs.map(cleanDoc)
 
     return res.json({
       cached: false,
@@ -1838,9 +1295,9 @@ async function ultimateUpload(buffer, mimeType, baseName) {
   const attempts = [
     () => uploadCatbox(buffer, mimeType, generateFilename),
     () => uploadTermai(buffer, mimeType), // 🔥 FIXED: Passed mimeType
-    () => uploadElaina(buffer, mimeType, generateFilename),  
-    () => uploadPixhost(buffer, `${baseName}.${mimeType.split("/")[1] || "jpg"}`),  
-    () => uploadTop4Top(buffer, mimeType, generateFilename),    
+    () => uploadElaina(buffer, mimeType, generateFilename),
+    () => uploadPixhost(buffer, `${baseName}.${mimeType.split("/")[1] || "jpg"}`),
+    () => uploadTop4Top(buffer, mimeType, generateFilename),
     () => uploadLitterBox(buffer, mimeType, generateFilename),
     () => uploadPixeldrain(buffer, mimeType, generateFilename),
     () => uploadGofile(buffer, mimeType, generateFilename),
